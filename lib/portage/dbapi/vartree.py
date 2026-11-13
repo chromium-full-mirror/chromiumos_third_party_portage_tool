@@ -3943,12 +3943,15 @@ class dblink(object):
 		# Apply INSTALL_MASK before collision-protect, since it may
 		# be useful to avoid collisions in some scenarios.
 		# We cannot detect if this is needed or not here as INSTALL_MASK can be
-		# modified by bashrc files.
-		phase = MiscFunctionsProcess(background=False,
-			commands=["preinst_mask"], phase="preinst",
-			scheduler=self._scheduler, settings=self.settings)
-		phase.start()
-		phase.wait()
+		# modified by bashrc files. For binary merges, Binpkg._setup_exit()
+		# already ran preinst_mask before extraction so build-info/INSTALL_MASK
+		# is populated; install_mask_dir() below still enforces the full mask.
+		if not is_binpkg:
+			phase = MiscFunctionsProcess(background=False,
+				commands=["preinst_mask"], phase="preinst",
+				scheduler=self._scheduler, settings=self.settings)
+			phase.start()
+			phase.wait()
 		try:
 			with io.open(_unicode_encode(os.path.join(inforoot, "INSTALL_MASK"),
 				encoding=_encodings['fs'], errors='strict'),

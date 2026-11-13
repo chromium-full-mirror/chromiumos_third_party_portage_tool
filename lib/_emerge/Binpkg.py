@@ -12,6 +12,7 @@ from _emerge.CompositeTask import CompositeTask
 from _emerge.BinpkgVerifier import BinpkgVerifier
 from _emerge.EbuildMerge import EbuildMerge
 from _emerge.EbuildBuildDir import EbuildBuildDir
+from _emerge.MiscFunctionsProcess import MiscFunctionsProcess
 from _emerge.SpawnProcess import SpawnProcess
 from portage.eapi import eapi_exports_replace_vars
 from portage.util import ensure_dirs
@@ -321,10 +322,45 @@ class Binpkg(CompositeTask):
 			self._async_unlock_builddir(returncode=self.returncode)
 			return
 
+		# Run preinst_mask before extraction so BinpkgExtractorAsync gets the
+		# post-bashrc INSTALL_MASK and skips extracting masked paths in tar.
+		# preinst_mask only evaluates bashrc hooks + no{man,info,doc} and
+		# writes build-info/INSTALL_MASK; it does not read ${D}.
+		mask_phase = MiscFunctionsProcess(background=self.background,
+			commands=["preinst_mask"], phase="preinst",
+			scheduler=self.scheduler, settings=self.settings)
+		self._start_task(mask_phase, self._preinst_mask_exit)
+
+	def _preinst_mask_exit(self, mask_phase):
+		if self._default_exit(mask_phase) != os.EX_OK:
+			self._async_unlock_builddir(returncode=self.returncode)
+			return
+
+		# Read EPREFIX before extraction (also used by _extractor_exit).
+		try:
+			with open(os.path.join(self._infloc, "EPREFIX"),
+				encoding=_encodings['repo.content'], errors='replace') as f:
+				self._build_prefix = f.read().rstrip('\n')
+		except OSError:
+			self._build_prefix = ""
+
+		# INSTALL_MASK paths are relative to ${ED}, while tar archive members
+		# are relative to ${D}. Skip tar exclusion on prefixed builds and let
+		# install_mask_dir() apply INSTALL_MASK after chpathtool runs.
+		install_mask = None
+		if not self._build_prefix and not self.settings["EPREFIX"]:
+			try:
+				with open(os.path.join(self._infloc, "INSTALL_MASK"),
+					encoding=_encodings['repo.content'], errors='replace') as f:
+					install_mask = f.read()
+			except OSError:
+				pass
+
 		extractor = BinpkgExtractorAsync(background=self.background,
 			env=self.settings.environ(),
 			features=self.settings.features,
 			image_dir=self._image_dir,
+			install_mask=install_mask,
 			pkg=self.pkg, pkg_path=self._pkg_path,
 			logfile=self.settings.get("PORTAGE_LOG_FILE"),
 			scheduler=self.scheduler)
@@ -337,14 +373,6 @@ class Binpkg(CompositeTask):
 				self._pkg_path, noiselevel=-1, level=logging.ERROR)
 			self._async_unlock_builddir(returncode=self.returncode)
 			return
-
-		try:
-			with io.open(_unicode_encode(os.path.join(self._infloc, "EPREFIX"),
-				encoding=_encodings['fs'], errors='strict'), mode='r',
-				encoding=_encodings['repo.content'], errors='replace') as f:
-				self._build_prefix = f.read().rstrip('\n')
-		except IOError:
-			self._build_prefix = ""
 
 		if self._build_prefix == self.settings["EPREFIX"]:
 			ensure_dirs(self.settings["ED"])

@@ -20,22 +20,52 @@ import subprocess
 import tarfile
 
 
+def _install_mask_tar_excludes(install_mask):
+	"""Return ./-prefixed tar --exclude patterns for safe anchored INSTALL_MASK entries."""
+	patterns = (install_mask or "").split()
+	# InstallMask applies -pattern negations in order to unmask earlier matches;
+	# GNU tar cannot re-include an already-excluded entry, so fall back cleanly.
+	if any(p.startswith("-") for p in patterns):
+		return []
+	# Only translate patterns that GNU tar matches as an exact subset of
+	# InstallMask (install_mask_dir still runs during merge as a backstop):
+	# - leading "/" required (unanchored patterns match basename only)
+	# - no ?[]\ (fnmatch and GNU tar differ on escapes and character classes)
+	# - no empty, ".", or ".." segments (excludes "/", trailing-"/" dir-only
+	#   patterns, "//", and non-canonical paths)
+	return [
+		"." + p for p in patterns
+		if p.startswith("/")
+		and not any(c in p for c in "?[]\\")
+		and all(part not in ("", ".", "..") for part in p.split("/")[1:])
+	]
+
+
 class BinpkgExtractorAsync(SpawnProcess):
 
-	__slots__ = ("features", "image_dir", "pkg", "pkg_path")
+	__slots__ = ("features", "image_dir", "install_mask", "pkg", "pkg_path")
 
 	_shell_binary = portage.const.BASH_BINARY
 
 	def _start(self):
-		tar_options = ""
+		tar_options = []
 		if "xattr" in self.features:
 			process = subprocess.Popen(["tar", "--help"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 			output = process.communicate()[0]
 			if b"--xattrs" in output:
-				tar_options = ["--xattrs", "--xattrs-include='*'"]
+				tar_options.extend(["--xattrs", "--xattrs-include='*'"])
 				for x in portage.util.shlex_split(self.env.get("PORTAGE_XATTR_EXCLUDE", "")):
 					tar_options.append(portage._shell_quote("--xattrs-exclude=%s" % x))
-				tar_options = " ".join(tar_options)
+		excludes = _install_mask_tar_excludes(self.install_mask)
+		if excludes:
+			# Placed after --xattrs-exclude so --anchored only affects the
+			# ./-prefixed --exclude patterns below. --wildcards-match-slash
+			# mirrors InstallMask's fnmatch behavior where * crosses /.
+			# Archives without ./ prefixes safely miss these patterns and
+			# fall back to install_mask_dir() during merge.
+			tar_options.extend(["--anchored", "--wildcards", "--wildcards-match-slash"])
+			tar_options.extend(portage._shell_quote("--exclude=%s" % x) for x in excludes)
+		tar_options = " ".join(tar_options)
 
 		decomp = _compressors.get(compression_probe(self.pkg_path))
 		if decomp is not None:
